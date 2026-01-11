@@ -1,12 +1,16 @@
 from app.services.erp_client import FakeERPClient
-from app.actions.project_create import CreateProjectAction
-from app.actions.task_add import AddTaskToProjectAction
-from app.actions.project_list import ListProjectsAction
+from app.actions.projects_create import ProjectsCreate
+from app.actions.projects_tasks_add import ProjectsTasksAdd
+from app.actions.projects_list import ProjectsList
+from app.actions.inventory_movements_add import InventoryMovementsAdd
+from app.actions.employees_checkin_add import EmployeesCheckinAdd
 
 def build_actions(erp: FakeERPClient):
     actions = [
-        CreateProjectAction(erp),
-        AddTaskToProjectAction(erp),
-        ListProjectsAction(erp),
+        ProjectsCreate(erp),
+        ProjectsTasksAdd(erp),
+        ProjectsList(erp),
+        InventoryMovementsAdd(erp),
+        EmployeesCheckinAdd(erp)
     ]
     return {a.spec.name: a for a in actions}

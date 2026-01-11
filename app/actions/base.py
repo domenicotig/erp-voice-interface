@@ -1,28 +1,24 @@
 from __future__ import annotations
-from dataclasses import dataclass
 from typing import Any
-
-@dataclass
-class ActionSpec:
-    name: str
-    description: str
-    required_params: dict[str, str]   # param -> descrizione
-    optional_params: dict[str, str]   # param -> descrizione
-
-class ActionError(Exception):
-    pass
+from app.catalog.specs import ActionSpec
 
 class Action:
     spec: ActionSpec
 
     def validate(self, params: dict[str, Any]) -> tuple[bool, list[str], dict[str, Any]]:
         """
-        Hard validation.
-        Returns: (ok, missing_required, normalized_params)
+        Hard validation: controlla required + normalizzazioni base.
+        Ritorna (ok, missing, normalized_params)
         """
-        missing = [p for p in self.spec.required_params.keys() if not params.get(p)]
-        # normalizzazione base (override nei figli se serve)
+        missing = []
         normalized = dict(params)
+
+        # required missing
+        for p in self.spec.required_params:
+            v = normalized.get(p.name)
+            if v is None or (isinstance(v, str) and not v.strip()):
+                missing.append(p.name)
+
         return (len(missing) == 0, missing, normalized)
 
     async def execute(self, params: dict[str, Any]) -> dict[str, Any]:

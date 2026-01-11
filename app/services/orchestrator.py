@@ -7,6 +7,8 @@ from app.db.models import Conversation, Message, LLMCall, ActionRun
 from app.actions.base import Action
 from app.core.config import settings
 
+from app.services.json_parse import prefill_from_regex_hints, apply_generic_blacklist
+
 class Orchestrator:
     def __init__(self, llm, actions: dict[str, Action]):
         self.llm = llm
@@ -50,7 +52,21 @@ class Orchestrator:
         ))
         await db.commit()
 
-    async def handle_message(self, db: AsyncSession, conversation_id, user_text: str) -> dict[str, Any]:
+    async def _get_action_specs_from_db(self, db: AsyncSession, catalog, assist_mode: bool):
+        actions_db = await catalog.get_enabled_actions(db)
+        hints_map = await catalog.get_hints_for_actions(db, [a.id for a in actions_db])
+        specs = catalog.action_specs(actions_db, hints_map, assist_mode=assist_mode)
+        # 4) FILTRO: mostro al modello solo azioni implementate nel backend
+        specs = [s for s in specs if s["name"] in self.actions]
+        return specs
+
+    def _find_spec(self, action_specs: list[dict], action_name: str) -> dict | None:
+        for s in action_specs:
+            if s["name"] == action_name:
+                return s
+        return None
+
+    async def handle_message(self, db, conversation_id, user_text: str, assist_mode: bool, catalog) -> dict[str, Any]:
         conv = await self._get_or_create_conversation(db, conversation_id)
 
         await self._save_message(db, conv.id, "user", user_text)
@@ -95,13 +111,24 @@ class Orchestrator:
             raw = await self.llm._call(llm_prompt) if hasattr(self.llm, "_call") else ""
             parsed = None
             if raw:
-                from app.services.llm import _extract_first_json_object  # evita duplicare
+                from app.services.ollama_client import _extract_first_json_object  # evita duplicare
                 parsed = _extract_first_json_object(raw)
             # fallback: se provider non espone _call, usa interpret normale
             if parsed is None:
                 parsed = await self.llm.interpret(user_text, action_specs)
 
             new_params = (parsed or {}).get("parameters", {}) or {}
+
+            # --- QUI: filtri dinamici (hints regex + generic blacklist) ---
+            action_specs_db = await self._get_action_specs_from_db(db, catalog, assist_mode=assist_mode)
+            chosen_spec = self._find_spec(action_specs_db, action_name)
+
+            if chosen_spec:
+                if assist_mode:
+                    new_params = prefill_from_regex_hints(user_text, chosen_spec.get("hints", []), new_params)
+                new_params = apply_generic_blacklist(user_text, chosen_spec, new_params)
+            # --- FINE filtro dinamico ---
+
             for k, v in new_params.items():
                 if v is not None and v != "":
                     slots[k] = v
@@ -131,6 +158,17 @@ class Orchestrator:
 
             llm_res = await self._interpret_and_log(db, conv.id, user_text, [self._action_spec_dict(action)], purpose="extract_required")
             new_params = (llm_res.get("parameters") or {})
+
+            # --- QUI: filtri dinamici (hints regex + generic blacklist) ---
+            action_specs = await self._get_action_specs_from_db(db, catalog, assist_mode=assist_mode)
+            chosen_spec = self._find_spec(action_specs, action_name)
+
+            if chosen_spec:
+                if assist_mode:
+                    new_params = prefill_from_regex_hints(user_text, chosen_spec.get("hints", []), new_params)
+                new_params = apply_generic_blacklist(user_text, chosen_spec, new_params)
+            # --- FINE filtro dinamico ---
+
             slots.update({k: v for k, v in new_params.items() if v is not None and v != ""})
 
             ok, missing, normalized = action.validate(slots)
@@ -168,31 +206,25 @@ class Orchestrator:
             result = await self._execute_action(db, conv, action, slots)
             return result
 
-        # ========== NEW INTENT ==========
+        # ===== NEW INTENT (scelta azione dal catalog DB) =====
+        action_specs = await self._get_action_specs_from_db(db, catalog, assist_mode=assist_mode)
+        prompt_template = await catalog.get_prompt(db, "interpret")  # può essere None
+
         llm_res = await self._interpret_and_log(
-            db, conv.id, user_text,
-            [self._action_spec_dict(a) for a in self.actions.values()],
-            purpose="interpret"
+            db=db,
+            conv_id=conv.id,
+            user_text=user_text,
+            action_specs=action_specs,
+            purpose="interpret",
+            prompt_template=prompt_template,
         )
 
         action_name = llm_res.get("action")
         confidence = float(llm_res.get("confidence") or 0.0)
         params = llm_res.get("parameters") or {}
-        if action_name == "project.create":
-            proposed = (params.get("name") or "").strip()
-            user_lc = user_text.lower()
 
-            generic_names = {"nuovo progetto", "new project", "progetto nuovo", "progetto"}
-            proposed_lc = proposed.lower()
-
-            # se è generico oppure non appare nel testo, scartalo
-            if proposed and (
-                    proposed_lc in generic_names
-                    or proposed_lc not in user_lc
-            ):
-                params.pop("name", None)
-
-        if (not action_name) or (action_name not in self.actions) or confidence < 0.45:
+        # Validazione base intent
+        if (not action_name) or confidence < 0.45:
             text = (
                 "Non sono sicuro. Puoi chiedermi una di queste cose?\n"
                 "- Crea un progetto (es: Crea progetto \"Sito nuovo\")\n"
@@ -200,10 +232,26 @@ class Orchestrator:
                 "- Lista progetti (es: Mostra lista progetti)"
             )
             await self._save_message(db, conv.id, "assistant", text, meta={"type": "clarify"})
-            return {"conversation_id": str(conv.id), "type": "clarify", "text": text, "action": None, "slots": None, "state": "needs_clarification"}
+            return {"conversation_id": str(conv.id), "type": "clarify", "text": text, "action": None, "slots": None,
+                    "state": "needs_clarification"}
+
+        # Applica hints/blacklist generici in modo dinamico
+        chosen_spec = self._find_spec(action_specs, action_name)
+        if chosen_spec:
+            if assist_mode:
+                params = prefill_from_regex_hints(user_text, chosen_spec.get("hints", []), params)
+            params = apply_generic_blacklist(user_text, chosen_spec, params)
+
+        # Ora passa alla tua Action "eseguibile" (quella in self.actions)
+        if action_name not in self.actions:
+            text = f"Azione riconosciuta ({action_name}) ma non ancora implementata nel backend."
+            await self._save_message(db, conv.id, "assistant", text, meta={"type": "error"})
+            return {"conversation_id": str(conv.id), "type": "error", "text": text, "action": action_name,
+                    "slots": None, "state": "completed"}
 
         action = self.actions[action_name]
         slots = dict(params)
+
         ok, missing, normalized = action.validate(slots)
         slots = normalized
 
@@ -246,9 +294,14 @@ class Orchestrator:
             "optional_params": s.optional_params,
         }
 
-    async def _interpret_and_log(self, db: AsyncSession, conv_id, user_text: str, action_specs: list[dict], purpose: str):
+    async def _interpret_and_log(self, db, conv_id, user_text, action_specs, purpose, prompt_template=None):
+
         # chiama provider
-        llm_res = await self.llm.interpret(user_text=user_text, action_specs=action_specs)
+        llm_res = await self.llm.interpret(
+            user_text=user_text,
+            action_specs=action_specs,
+            prompt_template=prompt_template,
+        )
 
         # logga come LLMCall (prompt minimale)
         db.add(LLMCall(
